@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Зоряний Слух Мобільний</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { touch-action: none; overflow: hidden; }
+        .game-screen {
+            height: 100vh;
+            background: #020617;
+            color: white;
+            display: flex;
+            flex-direction: column;
+            position: relative;
+        }
+        .touch-zone {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: 1px solid #1e293b;
+            font-weight: bold;
+            text-transform: uppercase;
+        }
+        .sr-only {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            border: 0;
+        }
+        #joystick-area {
+            height: 30%;
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+        }
+        #fire-area {
+            height: 20%;
+            background: #7f1d1d;
+        }
+        #reload-area {
+            height: 12%;
+            background: #1e3a8a;
+        }
+    </style>
+</head>
+<body role="application" aria-label="Космічна гра Зоряний Слух">
+
+<div class="game-screen">
+    <!-- Header / Stats -->
+    <div class="p-4 bg-slate-900 flex justify-between items-center" aria-live="polite">
+        <div id="stats">❤️ 100% | 🚀 0 | 🔫 8</div>
+        <button id="start-btn" class="bg-blue-600 px-6 py-2 rounded font-bold">ПОЧАТИ</button>
+    </div>
+
+    <div id="status-msg" class="sr-only" aria-live="assertive"></div>
+
+    <div id="motion-note" class="p-2 text-center text-sm text-gray-400">Нахиляйте телефон вліво-вправо — корабель рухається. Різкий помах вперед — постріл. Різкий помах убік — перезарядка. Перший запуск почнеться з короткого калібрування.</div>
+
+    <!-- Запасні кнопки (якщо датчики недоступні) -->
+    <div id="joystick-area">
+        <div id="move-left" class="touch-zone" role="button" aria-label="Рух ліворуч">Вліво</div>
+        <div id="move-right" class="touch-zone" role="button" aria-label="Рух праворуч">Вправо</div>
+    </div>
+
+    <div id="fire-area" class="touch-zone" role="button" aria-label="Вогонь">ПОСТРІЛ</div>
+    <div id="reload-area" class="touch-zone" role="button" aria-label="Перезарядка">ПЕРЕЗАРЯДКА</div>
+    <button id="calib-btn" class="bg-slate-700 px-4 py-2 m-2 rounded">Калібрувати нахил</button>
+</div>
+
+<script>
+    // ===== НАЛАШТУВАННЯ (змінюйте тут) =====
+    const TILT_RANGE_DEG = 25;      // на скільки градусів нахилу корабель доходить до краю
+    const TILT_DEADZONE_DEG = 3;    // мертва зона біля центру
+    const FIRE_THRESHOLD = 12;      // сила помаху вперед для пострілу (менше = чутливіше)
+    const RELOAD_THRESHOLD = 12;    // сила помаху убік для перезарядки
+    const FIRE_COOLDOWN_MS = 350;
+    const RELOAD_COOLDOWN_MS = 900;
+    const MAGAZINE = 8;             // патронів в обоймі
+    const RELOAD_TIME_MS = 1200;    // скільки триває перезарядка
+    // --- Типи ворогів: hp = скільки влучань, speed = множник швидкості, damage = шкода при прориві,
+    //     points = очки, pulse = відстань між сигналами радара, hitW = наскільки точно треба цілитися
+    const ENEMY_TYPES = {
+        missile: {name: 'Ракета',            hp: 1,  speed: 1.3, damage: 20,  points: 1,  pulse: 8,  hitW: 0.4},
+        evasive: {name: 'Маневруюча ракета', hp: 1,  speed: 1.0, damage: 20,  points: 2,  pulse: 12, hitW: 0.4},
+        fighter: {name: 'Винищувач',         hp: 2,  speed: 0.55, damage: 20, points: 3,  pulse: 15, hitW: 0.4},
+        cruiser: {name: 'Важкий крейсер',    hp: 16, speed: 0.5, damage: 100, points: 20, pulse: 20, hitW: 0.75}
+    };
+
+    // --- Сюжет: хвилі. count = скільки ворогів, maxAlive = скільки одночасно, gapMs = пауза між появами
+    const STORY_INTRO = "Пілоте, ворожий важкий крейсер іде в атаку. Спершу він випустить ракети, потім маневруючі ракети і винищувачі. Знищіть їх, а тоді й сам крейсер.";
+    const STORY = [
+        {key: 'missile', count: 8, maxAlive: 2, gapMs: 1800,
+         intro: "Хвиля один. Ракети. Вони швидкі, але одного влучання досить."},
+        {key: 'evasive', count: 8, maxAlive: 2, gapMs: 2200,
+         intro: "Хвиля два. Маневруючі ракети. Вони хитаються з боку в бік, цільтеся уважно."},
+        {key: 'fighter', count: 6, maxAlive: 2, gapMs: 3500,
+         intro: "Хвиля три. Винищувачі. Вони стріляють у відповідь. Почувши постріл, ухиляйтеся нахилом."},
+        {key: 'cruiser', count: 1, maxAlive: 1, gapMs: 0,
+         intro: "Остання хвиля. Важкий крейсер, звідки все це запускали. Він повільний, але могутній. Збийте його."}
+    ];
+    const INTRO_DELAY_MS = 9000;        // пауза на вступ перед першою хвилею
+    const WAVE_START_DELAY_MS = 5500;   // пауза після оголошення хвилі
+    const BETWEEN_WAVES_MS = 2000;      // пауза між хвилями
+    const WAVE_HEAL = 10;               // скільки здоров'я повертається між хвилями (патрони теж поповнюються)
+
+    const SHOT_FLIGHT_MS = 900;         // скільки летить постріл винищувача (час на ухилення)
+    const SHOT_DAMAGE = 10;
+    const SHOT_INTERVAL_MS = 3200;      // як часто стріляє винищувач
+    const CRUISER_HOLD_DIST = 45;       // на якій відстані зупиняється крейсер
+    const CRUISER_SHOT_FLIGHT_MS = 1100;
+    const CRUISER_SHOT_DAMAGE = 15;
+    // =======================================
+
+    let audioCtx;
+    let ammo = MAGAZINE;
+    let reloading = false;
+    let motionActive = false;
+    let roll = 0;            // поточний нахил у градусах
+    let hasGravity = false;
+    let calib = null;        // {zero, right, left} — виміряні значення нахилу
+    let calibrating = false;
+    let gravZ = 0;
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    let lastZone = 0;
+    let lastFireT = 0, lastReloadT = 0, lastEmptyT = 0;
+    let gravX = 0, gravY = 0;
+    let gameActive = false;
+    let shipX = 0;
+    let score = 0;
+    let health = 100;
+    let enemies = [];
+    let shots = [];
+    let waveIdx = -1;
+    let waveSpawned = 0;
+    let waveState = 'between';   // between | countdown | active
+    let nextEventAt = 0;
+    let nextSpawnAt = 0;
+    let warnedShot = false;
+    let gameLoop;
+
+    const statusMsg = document.getElementById('status-msg');
+    const stats = document.getElementById('stats');
+    const startBtn = document.getElementById('start-btn');
+
+    function announce(text) {
+        statusMsg.textContent = '';
+        setTimeout(() => { statusMsg.textContent = text; }, 50);
+    }
+
+    function initAudio() {
+        if (!audioCtx) {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+            audioCtx.resume();
+        }
+    }
+
+    function playSound(freq, pan, duration, type = 'sine', vol = 0.1) {
+        if (!audioCtx || audioCtx.state !== 'running') return;
+        const osc = audioCtx.createOscillator();
+        const panner = audioCtx.createStereoPanner();
+        const gain = audioCtx.createGain();
+
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        panner.pan.setValueAtTime(pan, audioCtx.currentTime);
+        gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+
+        osc.connect(panner);
+        panner.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+    }
+
+    function playNoise(duration, pan, vol = 0.2) {
+        if (!audioCtx || audioCtx.state !== 'running') return;
+        const len = Math.floor(audioCtx.sampleRate * duration);
+        const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        const panner = audioCtx.createStereoPanner();
+        panner.pan.value = pan;
+        const gain = audioCtx.createGain();
+        gain.gain.value = vol;
+        src.connect(panner);
+        panner.connect(gain);
+        gain.connect(audioCtx.destination);
+        src.start();
+    }
+
+    const clamp1 = v => Math.max(-1, Math.min(1, v));
+
+    function spawnEnemy(key, opts = {}) {
+        const t = ENEMY_TYPES[key];
+        const now = Date.now();
+        const baseSpeed = 1.2 + Math.max(waveIdx, 0) * 0.1 + (opts.bonus || 0);
+        const e = {
+            key, type: t,
+            x: opts.x !== undefined ? opts.x : (Math.random() * 2 - 1),
+            dist: opts.dist || 100,
+            speed: (opts.speed || baseSpeed) * t.speed,
+            hp: t.hp, maxHp: t.hp,
+            phase: Math.random() * Math.PI * 2,
+            nextShot: now + 3000,
+            nextPulse: 0,
+            nextLaunch: now + 7000,
+            cphase: 1
+        };
+        if (key === 'evasive') e.x = Math.sin(e.phase) * 0.9;
+        if (key === 'cruiser') {
+            e.x = Math.sin(e.phase) * 0.8;
+            announce("Крейсер наближається");
+        }
+        enemies.push(e);
+        return e;
+    }
+
+    // Сигнал радара: у кожного типу свій тембр
+    function pulseSound(e) {
+        const prog = 100 - e.dist;
+        switch (e.key) {
+            case 'missile':
+                playSound(600 + prog * 10, e.x, 0.05, 'sine', 0.09);
+                break;
+            case 'evasive': {
+                const f = 350 + prog * 6;
+                playSound(f, e.x, 0.06, 'triangle', 0.1);
+                setTimeout(() => playSound(f * 1.25, e.x, 0.06, 'triangle', 0.1), 80);
+                break;
+            }
+            case 'fighter':
+                playSound(160 + prog * 3, e.x, 0.1, 'square', 0.06);
+                setTimeout(() => playSound(120 + prog * 3, e.x, 0.1, 'square', 0.06), 120);
+                break;
+        }
+    }
+
+    function fireShot(e, aimX, flight, damage = SHOT_DAMAGE) {
+        const now = Date.now();
+        shots.push({x: aimX, born: now, land: now + flight, tick: now, damage});
+        playSound(260, e.x, 0.25, 'sawtooth', 0.14);
+        playSound(180, e.x, 0.25, 'square', 0.08);
+    }
+
+    function processShots(now) {
+        for (let i = shots.length - 1; i >= 0; i--) {
+            const sh = shots[i];
+            if (now - sh.tick > 120) {
+                sh.tick = now;
+                const prog = Math.min(1, (now - sh.born) / (sh.land - sh.born));
+                playSound(300 + prog * 700, sh.x, 0.08, 'triangle', 0.1);
+            }
+            if (now >= sh.land) {
+                shots.splice(i, 1);
+                if (Math.abs(shipX - sh.x) < 0.4) {
+                    health -= sh.damage;
+                    playNoise(0.3, sh.x, 0.3);
+                    playSound(90, 0, 0.4, 'sawtooth', 0.2);
+                    updateStats();
+                    announce(`Влучання! Залишилось ${health} відсотків`);
+                    if (health <= 0) { gameOver(); return; }
+                } else {
+                    playSound(500, sh.x, 0.12, 'sine', 0.06);   // постріл пролетів повз
+                }
+            }
+        }
+    }
+
+    function updateCruiser(e, now) {
+        const frac = e.hp / e.maxHp;
+        const ph = frac > 0.66 ? 1 : frac > 0.33 ? 2 : 3;
+        if (e.dist > CRUISER_HOLD_DIST) e.dist -= e.speed;
+        e.phase += 0.02 + ph * 0.01;
+        e.x = Math.sin(e.phase) * 0.8;
+
+        // Гул двигунів крейсера
+        if (now >= e.nextPulse) {
+            playSound(55, e.x, 0.5, 'sawtooth', 0.14);
+            playSound(83, e.x, 0.5, 'sawtooth', 0.08);
+            e.nextPulse = now + 900;
+        }
+        if (e.dist > CRUISER_HOLD_DIST) return;
+
+        if (ph !== e.cphase) {
+            e.cphase = ph;
+            e.nextLaunch = now + 2000;
+            announce(ph === 2 ? "Крейсер пошкоджено. Він запускає ракети!" : "Крейсер у розпачі! Подвійний вогонь і ракети!");
+        }
+        if (now >= e.nextShot) {
+            fireShot(e, shipX, CRUISER_SHOT_FLIGHT_MS, CRUISER_SHOT_DAMAGE);
+            if (ph === 3) fireShot(e, clamp1(shipX + (shipX > 0 ? -0.9 : 0.9)), CRUISER_SHOT_FLIGHT_MS, CRUISER_SHOT_DAMAGE);
+            e.nextShot = now + (ph === 1 ? 3400 : ph === 2 ? 3000 : 2800);
+        }
+        if (ph >= 2 && now >= e.nextLaunch) {
+            spawnEnemy('missile', {x: e.x, dist: e.dist, speed: 0.9});
+            playNoise(0.3, e.x, 0.15);
+            playSound(250, e.x, 0.35, 'sawtooth', 0.1);
+            e.nextLaunch = now + (ph === 2 ? 7000 : 5000);
+        }
+    }
+
+    // повертає true, якщо ворог дістався до гравця
+    function updateEnemy(e, now) {
+        if (e.key === 'cruiser') { updateCruiser(e, now); return false; }
+        const t = e.type;
+        const prev = e.dist;
+        e.dist -= e.speed;
+        if (e.key === 'evasive') {
+            e.phase += 0.11;
+            e.x = Math.sin(e.phase) * 0.9;
+        }
+        if (Math.floor(prev / t.pulse) !== Math.floor(e.dist / t.pulse)) pulseSound(e);
+
+        if (e.key === 'fighter' && e.dist < 85 && now >= e.nextShot) {
+            fireShot(e, shipX, SHOT_FLIGHT_MS);
+            e.nextShot = now + SHOT_INTERVAL_MS;
+            if (!warnedShot) {
+                warnedShot = true;
+                announce("Винищувач відкрив вогонь! Ухиляйтеся");
+            }
+        }
+        if (e.dist <= 0) {
+            health -= t.damage;
+            playSound(80, 0, 0.4, 'sawtooth', 0.2);
+            updateStats();
+            announce(`Удар! Залишилось ${health} відсотків`);
+            return true;
+        }
+        return false;
+    }
+
+    function startWave(i) {
+        waveIdx = i;
+        waveSpawned = 0;
+        waveState = 'countdown';
+        nextEventAt = Date.now() + WAVE_START_DELAY_MS;
+        if (i > 0) {
+            ammo = MAGAZINE;
+            reloading = false;
+            health = Math.min(100, health + WAVE_HEAL);
+        }
+        updateStats();
+        announce(STORY[i].intro);
+    }
+
+    function updateWaves(now) {
+        if (waveState === 'between') {
+            if (now >= nextEventAt) startWave(waveIdx + 1);
+        } else if (waveState === 'countdown') {
+            if (now >= nextEventAt) { waveState = 'active'; nextSpawnAt = now; }
+        } else {
+            const w = STORY[waveIdx];
+            if (waveSpawned < w.count && enemies.length < w.maxAlive && now >= nextSpawnAt) {
+                spawnEnemy(w.key, {bonus: waveSpawned * 0.03});
+                waveSpawned++;
+                nextSpawnAt = now + w.gapMs;
+            }
+            if (waveSpawned >= w.count && enemies.length === 0) {
+                if (waveIdx >= STORY.length - 1) { victory(); return; }
+                playSound(600, -0.5, 0.15, 'sine', 0.15);
+                setTimeout(() => playSound(800, 0, 0.15, 'sine', 0.15), 150);
+                setTimeout(() => playSound(1000, 0.5, 0.25, 'sine', 0.15), 300);
+                announce("Хвилю знищено");
+                waveState = 'between';
+                nextEventAt = now + BETWEEN_WAVES_MS;
+            }
+        }
+    }
+
+    function update() {
+        if (!gameActive || calibrating) return;
+        const now = Date.now();
+        processShots(now);
+        if (!gameActive) return;
+        updateWaves(now);
+        if (!gameActive) return;
+        for (let i = enemies.length - 1; i >= 0; i--) {
+            const e = enemies[i];
+            if (!e) continue;
+            if (updateEnemy(e, now)) {
+                const idx = enemies.indexOf(e);
+                if (idx >= 0) enemies.splice(idx, 1);
+                if (health <= 0) { gameOver(); return; }
+            }
+        }
+    }
+
+    function updateStats() {
+        stats.textContent = `❤️ ${health}% | 🚀 ${score} | 🔫 ${ammo} | 🌊 ${Math.max(waveIdx + 1, 0)}/${STORY.length}`;
+    }
+
+    function removeEnemy(e) {
+        const idx = enemies.indexOf(e);
+        if (idx >= 0) enemies.splice(idx, 1);
+    }
+
+    function hitEnemy(e) {
+        e.hp--;
+        if (e.key === 'cruiser') {
+            playSound(1300, e.x, 0.06, 'square', 0.18);
+            playSound(120, e.x, 0.25, 'sawtooth', 0.2);
+            playSound(600 + (e.maxHp - e.hp) * 45, e.x, 0.2, 'triangle', 0.2);   // тон росте з кожним влучанням
+            if (e.hp > 0) return;
+            killCruiser(e);
+            return;
+        }
+        if (e.hp > 0) {
+            const taken = e.type.hp - e.hp;
+            playSound(1300, e.x, 0.06, 'square', 0.18);                      // дзвін по броні
+            playSound(800 + taken * 250, e.x, 0.18, 'triangle', 0.2);
+            announce(`Влучання, ще ${e.hp}`);
+            return;
+        }
+        switch (e.key) {
+            case 'missile':
+                playSound(1400, e.x, 0.15, 'sine', 0.2);
+                break;
+            case 'evasive':
+                playSound(800, e.x, 0.12, 'sine', 0.2);
+                setTimeout(() => playSound(1200, e.x, 0.15, 'sine', 0.2), 90);
+                break;
+            case 'fighter':
+                playNoise(0.35, e.x, 0.25);
+                playSound(900, e.x, 0.2, 'sine', 0.2);
+                break;
+        }
+        score += e.type.points;
+        removeEnemy(e);
+        const w = STORY[waveIdx];
+        if (w && w.key === 'cruiser') announce("Ракету збито");
+        else announce(`Знищено. Лишилось ${(w ? w.count - waveSpawned : 0) + enemies.length}`);
+        updateStats();
+    }
+
+    function killCruiser(e) {
+        score += e.type.points;
+        gameActive = false;
+        clearInterval(gameLoop);
+        enemies = [];
+        shots = [];
+        updateStats();
+        for (let i = 0; i < 7; i++) {
+            setTimeout(() => {
+                const pan = Math.random() * 2 - 1;
+                playNoise(0.6, pan, 0.3);
+                playSound(60 + Math.random() * 100, pan, 0.5, 'sawtooth', 0.2);
+            }, i * 250);
+        }
+        setTimeout(victory, 2200);
+    }
+
+    function victory() {
+        gameActive = false;
+        clearInterval(gameLoop);
+        enemies = [];
+        shots = [];
+        [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => playSound(f, 0, 0.35, 'sine', 0.2), i * 220));
+        startBtn.style.display = 'block';
+        startBtn.textContent = "ГРАТИ ЩЕ РАЗ";
+        announce(`Перемога! Крейсер знищено. Ваш рахунок ${score}`);
+    }
+
+    function shoot() {
+        if (!gameActive || calibrating) return;
+        initAudio();
+        if (reloading) return;
+        if (ammo <= 0) {
+            const now = Date.now();
+            if (now - lastEmptyT > 800) {
+                lastEmptyT = now;
+                playSound(150, 0, 0.08, 'square', 0.12);
+                announce("Порожньо. Перезарядіть");
+            }
+            return;
+        }
+        ammo--;
+        updateStats();
+        playSound(600, shipX, 0.1, 'square');
+        if (ammo === 1) playSound(220, 0, 0.12, 'triangle', 0.1);
+
+        // куля влучає в найближчого ворога на лінії вогню
+        let target = null;
+        for (const e of enemies) {
+            if (Math.abs(shipX - e.x) < e.type.hitW && (!target || e.dist < target.dist)) target = e;
+        }
+        if (target) hitEnemy(target);
+    }
+
+    function move(dir) {
+        initAudio();
+        shipX = Math.max(-1, Math.min(1, shipX + dir * 0.4));
+        playSound(300, shipX, 0.05, 'triangle');
+    }
+
+    function reload() {
+        if (!gameActive || reloading || ammo >= MAGAZINE) return;
+        initAudio();
+        reloading = true;
+        announce("Перезарядка");
+        playSound(250, -0.5, 0.06, 'square', 0.12);
+        setTimeout(() => playSound(350, 0.5, 0.06, 'square', 0.12), 350);
+        setTimeout(() => {
+            ammo = MAGAZINE;
+            reloading = false;
+            playSound(700, 0, 0.12, 'sine', 0.15);
+            updateStats();
+            announce("Готово");
+        }, RELOAD_TIME_MS);
+    }
+
+    function loadCalib() {
+        try {
+            const c = JSON.parse(localStorage.getItem('shooterCalib'));
+            if (c && isFinite(c.zero) && Math.abs(c.right - c.zero) > 5 && Math.abs(c.zero - c.left) > 5) calib = c;
+        } catch (_) {}
+    }
+    function saveCalib() {
+        try { localStorage.setItem('shooterCalib', JSON.stringify(calib)); } catch (_) {}
+    }
+
+    function setShipFromRoll() {
+        const c = calib || (hasGravity
+            ? {zero: roll, right: roll - TILT_RANGE_DEG, left: roll + TILT_RANGE_DEG}
+            : {zero: roll, right: roll + TILT_RANGE_DEG, left: roll - TILT_RANGE_DEG});
+        const dir = Math.sign(c.right - c.zero) || 1;
+        const d = (roll - c.zero) * dir;                 // >0 = вправо
+        const range = (d >= 0 ? Math.abs(c.right - c.zero) : Math.abs(c.zero - c.left)) * 0.85;
+        const dz = TILT_DEADZONE_DEG;
+        let v = 0;
+        if (Math.abs(d) > dz) v = Math.sign(d) * (Math.abs(d) - dz) / Math.max(range - dz, 1);
+        shipX = Math.max(-1, Math.min(1, v));
+        const zone = Math.round(shipX / 0.4);
+        if (gameActive && !calibrating && zone !== lastZone) {
+            lastZone = zone;
+            playSound(zone === 0 ? 400 : 300, shipX, 0.05, 'triangle');
+        }
+    }
+
+    function onOrientation(e) {
+        if (hasGravity || e.gamma === null || e.gamma === undefined) return;
+        roll = e.gamma;     // запасний варіант, якщо немає даних гравітації
+        setShipFromRoll();
+    }
+
+    function onMotion(e) {
+        const g = e.accelerationIncludingGravity;
+        const lin = e.acceleration;
+        let ax, ay, az;
+        if (lin && lin.x !== null) {
+            ax = lin.x; ay = lin.y; az = lin.z;
+        } else if (g && g.x !== null) {
+            gravX = gravX * 0.9 + g.x * 0.1;
+            gravY = gravY * 0.9 + g.y * 0.1;
+            gravZ = gravZ * 0.9 + g.z * 0.1;
+            ax = g.x - gravX; ay = g.y - gravY; az = g.z - gravZ;
+        } else return;
+
+        // Нахил із напрямку гравітації: працює і коли телефон лежить, і коли стоїть
+        if (g && g.x !== null && g.y !== null && g.z !== null) {
+            hasGravity = true;
+            if (Math.hypot(ax, ay, az) < 6) {      // під час помаху нахил не оновлюємо
+                const r = Math.atan2(g.x, Math.hypot(g.y, g.z)) * 180 / Math.PI;
+                roll = roll * 0.7 + r * 0.3;
+                setShipFromRoll();
+            }
+        }
+
+        if (!gameActive || calibrating) return;
+        const now = Date.now();
+        const absX = Math.abs(ax);
+        const fwd = Math.max(Math.abs(ay), Math.abs(az));   // «вперед» залежить від того, як тримаєте телефон
+        if (fwd > FIRE_THRESHOLD && fwd > absX * 1.5 && now - lastFireT > FIRE_COOLDOWN_MS) {
+            lastFireT = now;
+            shoot();
+        } else if (absX > RELOAD_THRESHOLD && absX > fwd * 1.5 && now - lastReloadT > RELOAD_COOLDOWN_MS) {
+            lastReloadT = now;
+            reload();
+        }
+    }
+
+    async function enableMotion() {
+        if (motionActive) return true;
+        try {
+            if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+                const r = await DeviceMotionEvent.requestPermission();
+                if (r !== 'granted') throw new Error('denied');
+                if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+                    try { await DeviceOrientationEvent.requestPermission(); } catch (_) {}
+                }
+            }
+            window.addEventListener('deviceorientation', onOrientation);
+            window.addEventListener('devicemotion', onMotion);
+            motionActive = true;
+            document.getElementById('joystick-area').style.display = 'none';
+            return true;
+        } catch (err) {
+            announce("Датчики руху недоступні. Користуйтеся кнопками.");
+            return false;
+        }
+    }
+
+    // Чекає, поки телефон нерухомо тримають у потрібному положенні
+    function waitStable(condition, timeoutMs = 15000, holdMs = 1500, tol = 3) {
+        return new Promise(resolve => {
+            const buf = [];
+            const t0 = Date.now();
+            const timer = setInterval(() => {
+                const now = Date.now();
+                buf.push({t: now, r: roll});
+                while (buf.length && now - buf[0].t > holdMs) buf.shift();
+                if (now - t0 > timeoutMs) { clearInterval(timer); resolve(null); return; }
+                if (now - t0 < holdMs) return;
+                const rs = buf.map(b => b.r);
+                const mn = Math.min(...rs), mx = Math.max(...rs);
+                const mean = rs.reduce((x, y) => x + y, 0) / rs.length;
+                if (mx - mn <= tol && condition(mean)) { clearInterval(timer); resolve(mean); }
+            }, 100);
+        });
+    }
+
+    async function runCalibration() {
+        if (calibrating) return false;
+        calibrating = true;
+        shots = [];
+        const fail = () => {
+            calibrating = false;
+            playSound(120, 0, 0.4, 'sawtooth', 0.15);
+            announce("Калібрування не вдалося. Спробуйте ще раз.");
+            return false;
+        };
+        announce("Калібрування. Тримайте телефон так, як будете грати, і не рухайте.");
+        await sleep(3500);
+        const zero = await waitStable(() => true);
+        if (zero === null) return fail();
+        playSound(500, 0, 0.15, 'sine', 0.15);
+
+        announce("Є. Тепер нахиліть телефон праворуч до краю і потримайте.");
+        await sleep(3000);
+        const right = await waitStable(m => Math.abs(m - zero) > 10);
+        if (right === null) return fail();
+        playSound(650, 0.8, 0.15, 'sine', 0.15);
+
+        announce("Тепер нахиліть ліворуч до краю і потримайте.");
+        await sleep(3000);
+        const left = await waitStable(m => Math.abs(m - zero) > 10 && (m - zero) * (right - zero) < 0);
+        if (left === null) return fail();
+        playSound(650, -0.8, 0.15, 'sine', 0.15);
+
+        calib = {zero, right, left};
+        saveCalib();
+        lastZone = 0;
+        calibrating = false;
+        playSound(800, 0, 0.3, 'sine', 0.2);
+        announce("Калібрування завершено. Повертайтеся в нейтральне положення.");
+        await sleep(2500);
+        return true;
+    }
+
+    async function calibrateClick() {
+        const ok = await enableMotion();
+        if (!ok) return;
+        await runCalibration();
+    }
+
+    function startGame() {
+        initAudio();
+        gameActive = true;
+        score = 0;
+        health = 100;
+        shipX = 0;
+        lastZone = 0;
+        ammo = MAGAZINE;
+        reloading = false;
+        enemies = [];
+        shots = [];
+        waveIdx = -1;
+        waveSpawned = 0;
+        waveState = 'between';
+        warnedShot = false;
+        nextEventAt = Date.now() + INTRO_DELAY_MS;
+        updateStats();
+        startBtn.style.display = 'none';
+        announce(STORY_INTRO);
+        if (gameLoop) clearInterval(gameLoop);
+        gameLoop = setInterval(update, 50);
+    }
+
+    function gameOver() {
+        gameActive = false;
+        shots = [];
+        enemies = [];
+        clearInterval(gameLoop);
+        startBtn.style.display = 'block';
+        startBtn.textContent = "ЩЕ РАЗ";
+        announce(`Гру закінчено на хвилі ${Math.max(waveIdx + 1, 1)}. Ваш рахунок ${score}`);
+    }
+
+    // Слухачі подій (працюють з VoiceOver через активований double-tap)
+    document.getElementById('move-left').onclick = () => move(-1);
+    document.getElementById('move-right').onclick = () => move(1);
+    document.getElementById('fire-area').onclick = () => shoot();
+    document.getElementById('reload-area').onclick = () => reload();
+    document.getElementById('calib-btn').onclick = () => calibrateClick();
+    loadCalib();
+    startBtn.onclick = async () => {
+        const ok = await enableMotion();
+        if (ok && !calib) {
+            const done = await runCalibration();
+            if (!done) return;
+        }
+        startGame();
+    };
+    // Для перевірки на комп'ютері
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft') move(-1);
+        else if (e.key === 'ArrowRight') move(1);
+        else if (e.key === ' ') shoot();
+        else if (e.key === 'r' || e.key === 'R') reload();
+    });
+
+</script>
+</body>
+</html>
